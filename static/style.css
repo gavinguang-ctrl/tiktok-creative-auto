@@ -333,7 +333,8 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
 .result-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
 .result-head input[type="checkbox"] { flex-shrink: 0; }
 .result-head strong { color: #fff; font-size: 14.5px; }
-.result-head small { color: var(--text-mute); font-size: 12px; margin-left: auto; }
+.result-head small { color: var(--text-mute); font-size: 12px; }
+.result-head .btn-small { margin-left: auto; flex-shrink: 0; }
 .result-files { display: flex; flex-wrap: wrap; gap: 8px; }
 .btn-download.is-new { border-color: var(--warn); color: var(--warn); background: rgba(255,194,75,0.08); }
 .new-tag {

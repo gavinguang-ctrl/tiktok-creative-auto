@@ -108,13 +108,15 @@ def load_results() -> dict:
     return _read_json(RESULTS_FILE, {})
 
 
-def save_result(task_id: str, name: str, time: str, files: list[dict]):
+def save_result(task_id: str, name: str, time: str, files: list[dict], submit_end: str = ""):
     """Record/merge a task's downloaded files. files: [{cid, filename, path}]."""
     with _lock:
         results = _read_json(RESULTS_FILE, {})
         entry = results.get(task_id, {"name": name, "time": time, "files": []})
         entry["name"] = name or entry.get("name", "")
         entry["time"] = time or entry.get("time", "")
+        if submit_end:
+            entry["submit_end"] = submit_end
         existing_cids = {f.get("cid") for f in entry["files"]}
         for f in files:
             if f.get("cid") not in existing_cids:
@@ -126,4 +128,92 @@ def save_result(task_id: str, name: str, time: str, files: list[dict]):
 
 def get_result(task_id: str) -> dict | None:
     return load_results().get(task_id)
+
+
+def dedupe_results() -> int:
+    """Remove cross-task duplicate videos caused by the old open-ended window.
+
+    Each cid (Creative agent_TIMESTAMP) is assigned to exactly one task: the one
+    whose [start, submit_end] window contains the cid's timestamp. If no window
+    matches (legacy entries without submit_end, or gaps), assign to the task
+    whose start time is the latest one still <= the cid timestamp (the task that
+    most plausibly created it). Returns the number of (task, cid) pairs removed.
+    """
+    import re
+    from datetime import datetime
+
+    with _lock:
+        results = _read_json(RESULTS_FILE, {})
+        if not results:
+            return 0
+
+        def to_stamp(s: str):
+            for fmt in ("%Y-%m-%d %H:%M:%S",):
+                try:
+                    return datetime.strptime(s, fmt).strftime("%Y%m%d%H%M%S")
+                except Exception:
+                    pass
+            return None
+
+        # Precompute each task's [start, end] in cid-timestamp form (UTC offset
+        # ignored — both cids and recorded times are in the same local frame here
+        # only as a fallback; the live path uses UTC consistently).
+        task_meta = {}
+        for tid, e in results.items():
+            start = to_stamp(e.get("time", ""))
+            end = to_stamp(e.get("submit_end", "")) if e.get("submit_end") else None
+            task_meta[tid] = (start, end)
+
+        # Collect all cids and where they currently appear
+        cid_owner = {}  # cid -> chosen task_id
+        all_cids = set()
+        for tid, e in results.items():
+            for f in e.get("files", []):
+                all_cids.add(f.get("cid"))
+
+        def cid_ts(cid: str):
+            m = re.search(r"(\d{14})", cid or "")
+            return m.group(1) if m else None
+
+        for cid in all_cids:
+            ts = cid_ts(cid)
+            candidates = [tid for tid, e in results.items()
+                          if any(f.get("cid") == cid for f in e.get("files", []))]
+            if len(candidates) == 1:
+                cid_owner[cid] = candidates[0]
+                continue
+            chosen = None
+            # 1) window containment (needs both bounds, with +5min margin already
+            #    baked into stored submit_end at save time is not present here, so
+            #    compare directly against recorded start/end)
+            if ts:
+                for tid in candidates:
+                    start, end = task_meta.get(tid, (None, None))
+                    if start and end and start <= ts <= end:
+                        chosen = tid
+                        break
+            # 2) latest start <= ts
+            if not chosen and ts:
+                best = None
+                for tid in candidates:
+                    start, _ = task_meta.get(tid, (None, None))
+                    if start and start <= ts and (best is None or start > task_meta[best][0]):
+                        best = tid
+                chosen = best
+            # 3) fallback: first candidate
+            cid_owner[cid] = chosen or candidates[0]
+
+        # Rebuild each task's files keeping only owned cids
+        removed = 0
+        for tid, e in results.items():
+            kept = []
+            for f in e.get("files", []):
+                if cid_owner.get(f.get("cid")) == tid:
+                    kept.append(f)
+                else:
+                    removed += 1
+            e["files"] = kept
+
+        _write_json(RESULTS_FILE, results)
+        return removed
 

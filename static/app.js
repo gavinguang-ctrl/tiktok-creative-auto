@@ -478,16 +478,54 @@ function renderResults(groups) {
       const newTag = f.is_new ? '<span class="new-tag">NEW</span>' : "";
       return `<a class="btn-download ${f.is_new ? "is-new" : ""}" href="${f.url}" download>${escapeHtml(f.filename)}${newTag}</a>`;
     }).join(" ");
+    const zipBtn = g.files.length
+      ? `<button class="btn-small" onclick="zipTask('${g.task_id}')">📦 打包下载本任务</button>`
+      : "";
     return `
       <div class="result-group">
         <div class="result-head">
           <input type="checkbox" class="rsel" value="${g.task_id}">
           <strong>${escapeHtml(g.name)}</strong>
           <small>${g.time} · ${g.files.length} 个视频</small>
+          ${zipBtn}
         </div>
         <div class="result-files">${files || '<span class="empty-hint">无文件</span>'}</div>
       </div>`;
   }).join("");
+}
+
+function zipTask(taskId) {
+  // Trigger the browser to download the task's zip directly.
+  window.location.href = `/api/results/${taskId}/zip`;
+}
+
+async function zipSelected() {
+  const ids = Array.from(document.querySelectorAll(".rsel:checked")).map((b) => b.value);
+  if (!ids.length) { alert("请先勾选任务名"); return; }
+  const status = document.getElementById("rescanStatus");
+  status.textContent = "打包中，请稍候...";
+  try {
+    const form = new FormData();
+    form.append("task_ids", ids.join(","));
+    const resp = await fetch("/api/results/zip", { method: "POST", body: form });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      status.textContent = "打包失败: " + (err.error || resp.statusText);
+      return;
+    }
+    // Extract filename from Content-Disposition, then save the blob
+    const cd = resp.headers.get("Content-Disposition") || "";
+    const m = cd.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)/i);
+    const fname = m ? decodeURIComponent(m[1]) : `videos_${ids.length}tasks.zip`;
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = fname; document.body.appendChild(a); a.click();
+    a.remove(); URL.revokeObjectURL(url);
+    status.textContent = `已打包 ${ids.length} 个任务的视频`;
+  } catch (e) {
+    status.textContent = "打包失败: " + e.message;
+  }
 }
 
 async function rescanSelected() {

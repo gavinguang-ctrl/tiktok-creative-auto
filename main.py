@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import os
 import uuid
 import logging
 from pathlib import Path
@@ -39,6 +40,7 @@ ws_connections: dict[str, list[WebSocket]] = {}
 task_queue: list[str] = []          # task_ids waiting to run, in order
 task_inputs: dict[str, InputData] = {}  # task_id -> its InputData
 task_started: dict[str, object] = {}    # task_id -> datetime started
+task_submit_end: dict[str, object] = {} # task_id -> datetime submission phase ended
 active_task_id: str | None = None
 _queue_worker_running = False
 _queue_event: asyncio.Event | None = None
@@ -49,6 +51,13 @@ async def lifespan(app: FastAPI):
     # Verify event loop supports subprocess (required by Playwright)
     loop = asyncio.get_running_loop()
     logger.info("Event loop type: %s", type(loop).__name__)
+    # One-time cleanup of cross-task duplicate download results (legacy data).
+    try:
+        removed = store.dedupe_results()
+        if removed:
+            logger.info("Deduped %d cross-task duplicate result entries", removed)
+    except Exception as e:
+        logger.warning("dedupe_results failed: %s", e)
     yield
     await browser_manager.close()
 
@@ -337,6 +346,12 @@ async def _run_task(task_id: str, input_data: InputData):
         if tasks[task_id].status == "stopped":
             return
 
+        # Mark the end of the submission phase. Since the queue runs tasks
+        # serially, [task_started_at, submit_end_at] uniquely bounds this task's
+        # videos and won't overlap later tasks.
+        submit_end_at = datetime.now()
+        task_submit_end[task_id] = submit_end_at
+
         effective_count = len(submitted_titles) - len(dead_titles)
         if effective_count == 0:
             tasks[task_id].status = "failed"
@@ -359,9 +374,10 @@ async def _run_task(task_id: str, input_data: InputData):
             dead_titles=dead_titles,
             pending_advance_titles=pending_advance_titles,
             on_progress=on_download_progress,
+            submit_end_at=submit_end_at,
         )
         tasks[task_id].result_paths = results
-        _archive_results(task_id, results, task_started_at)
+        _archive_results(task_id, results, task_started_at, submit_end_at)
 
         tasks[task_id].status = "completed"
         tasks[task_id].message = f"全部完成! 共下载 {len(results)} 个视频"
@@ -374,7 +390,7 @@ async def _run_task(task_id: str, input_data: InputData):
     await _broadcast(task_id, tasks[task_id].model_dump())
 
 
-def _archive_results(task_id: str, results: list[str], started_at):
+def _archive_results(task_id: str, results: list[str], started_at, submit_end_at=None):
     """Persist a task's downloaded files to results.json, keyed by task."""
     files = []
     for p in results:
@@ -382,7 +398,8 @@ def _archive_results(task_id: str, results: list[str], started_at):
         files.append({"cid": name, "filename": Path(p).name, "path": p})
     t = tasks.get(task_id)
     display_name = (t.name if t else "") or task_id
-    store.save_result(task_id, display_name, started_at.strftime("%Y-%m-%d %H:%M:%S"), files)
+    end_str = submit_end_at.strftime("%Y-%m-%d %H:%M:%S") if submit_end_at else ""
+    store.save_result(task_id, display_name, started_at.strftime("%Y-%m-%d %H:%M:%S"), files, submit_end=end_str)
 
 
 async def _run_rescan(rescan_id: str, target_task_ids: list[str]):
@@ -406,13 +423,21 @@ async def _run_rescan(rescan_id: str, target_task_ids: list[str]):
                 started_at = datetime.strptime(entry.get("time", ""), "%Y-%m-%d %H:%M:%S")
             except Exception:
                 started_at = datetime.now()
+            # window end = submission end if recorded (keeps rescan from grabbing
+            # later tasks' videos), else None for legacy entries
+            submit_end_at = None
+            if entry.get("submit_end"):
+                try:
+                    submit_end_at = datetime.strptime(entry["submit_end"], "%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    submit_end_at = None
             existing_cids = {f.get("cid") for f in entry.get("files", [])}
 
             async def on_prog(msg: str):
                 tasks[rescan_id].message = f"[{entry.get('name','')}] {msg}"
                 await _broadcast(rescan_id, tasks[rescan_id].model_dump())
 
-            new_files = await rescan_downloads(page, started_at, existing_cids, on_progress=on_prog)
+            new_files = await rescan_downloads(page, started_at, existing_cids, on_progress=on_prog, submit_end_at=submit_end_at)
             if new_files:
                 files = [{"cid": Path(p).stem, "filename": Path(p).name, "path": p} for p in new_files]
                 store.save_result(tid, entry.get("name", tid), entry.get("time", ""), files)
@@ -587,6 +612,90 @@ async def download_result_file(task_id: str, index: int):
     if not path or not Path(path).exists():
         return JSONResponse({"error": "File missing"}, status_code=404)
     return FileResponse(path, filename=files[index].get("filename"))
+
+
+def _safe_name(s: str) -> str:
+    """Sanitize a task name for use in a zip filename / folder."""
+    import re
+    s = re.sub(r'[\\/:*?"<>|]+', "_", (s or "").strip())
+    return s[:60] or "task"
+
+
+def _build_zip(task_ids: list[str], group_by_task: bool) -> tuple[str, str] | None:
+    """Build a zip of the given tasks' video files. Returns (zip_path, download_name)."""
+    import zipfile
+    from datetime import datetime
+
+    tmp_dir = DATA_DIR / "_tmp"
+    tmp_dir.mkdir(exist_ok=True)
+    results = store.load_results()
+    added = 0
+    zip_path = tmp_dir / f"videos_{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}.zip"
+
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
+        for tid in task_ids:
+            entry = results.get(tid)
+            if not entry:
+                continue
+            folder = _safe_name(entry.get("name", tid)) if group_by_task else ""
+            for f in entry.get("files", []):
+                p = f.get("path")
+                if not p or not Path(p).exists():
+                    continue
+                arcname = f"{folder}/{f.get('filename')}" if folder else f.get("filename")
+                zf.write(p, arcname)
+                added += 1
+
+    if added == 0:
+        try:
+            zip_path.unlink()
+        except Exception:
+            pass
+        return None
+
+    if len(task_ids) == 1:
+        entry = results.get(task_ids[0], {})
+        dl_name = _safe_name(entry.get("name", task_ids[0])) + ".zip"
+    else:
+        dl_name = f"videos_{len(task_ids)}tasks.zip"
+    return str(zip_path), dl_name
+
+
+@app.get("/api/results/{task_id}/zip")
+async def download_task_zip(task_id: str):
+    """Download all of one task's videos as a single zip."""
+    built = _build_zip([task_id], group_by_task=False)
+    if not built:
+        return JSONResponse({"error": "该任务没有可打包的视频文件"}, status_code=404)
+    zip_path, dl_name = built
+    return FileResponse(zip_path, filename=dl_name, media_type="application/zip",
+                        background=_cleanup_task(zip_path))
+
+
+@app.post("/api/results/zip")
+async def download_multi_zip(task_ids: str = Form("")):
+    """Download multiple tasks' videos as one zip (one subfolder per task)."""
+    ids = [i.strip() for i in task_ids.split(",") if i.strip()]
+    if not ids:
+        return JSONResponse({"error": "no task_ids"}, status_code=400)
+    built = _build_zip(ids, group_by_task=True)
+    if not built:
+        return JSONResponse({"error": "所选任务没有可打包的视频文件"}, status_code=404)
+    zip_path, dl_name = built
+    return FileResponse(zip_path, filename=dl_name, media_type="application/zip",
+                        background=_cleanup_task(zip_path))
+
+
+def _cleanup_task(path: str):
+    """Return a BackgroundTask that deletes the temp zip after the response sends."""
+    from starlette.background import BackgroundTask
+
+    def _rm():
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+    return BackgroundTask(_rm)
 
 
 @app.post("/api/results/rescan")

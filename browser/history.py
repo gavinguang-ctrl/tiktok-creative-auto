@@ -23,6 +23,18 @@ from config import (
 logger = logging.getLogger(__name__)
 
 
+def _to_utc_stamp(local_dt, offset_s: int = 0) -> str:
+    """Convert a local datetime to a UTC 'YYYYMMDDHHMMSS' string (card cid format).
+
+    offset_s shifts the moment before conversion (e.g. -60 for a start margin,
+    +300 for an end margin).
+    """
+    t = (local_dt.astimezone() + timedelta(seconds=offset_s)).utctimetuple()
+    return "{:04d}{:02d}{:02d}{:02d}{:02d}{:02d}".format(
+        t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec,
+    )
+
+
 async def download_and_advance_loop(
     page: Page,
     task_id: str,
@@ -31,6 +43,7 @@ async def download_and_advance_loop(
     dead_titles: list[str],
     pending_advance_titles: list[str],
     on_progress=None,
+    submit_end_at=None,
 ):
     """Check half-done tasks in chat, then download completed videos from history.
 
@@ -38,6 +51,10 @@ async def download_and_advance_loop(
       1. Go to chat page, check each submitted conversation for half-done tasks
       2. Go to history page, download completed videos
       3. Wait and repeat
+
+    Videos are claimed only within the task's time window [start, submit_end].
+    Because the queue runs tasks strictly serially, bounding by submit_end keeps
+    each task from sweeping in videos created by later tasks.
     """
     DOWNLOADS_DIR.mkdir(exist_ok=True)
     results: list[str] = []
@@ -49,12 +66,12 @@ async def download_and_advance_loop(
     if not to_download:
         return results
 
-    window_start_utc = (task_started_at.astimezone() - timedelta(seconds=60)).utctimetuple()
-    window_start_str = "{:04d}{:02d}{:02d}{:02d}{:02d}{:02d}".format(
-        window_start_utc.tm_year, window_start_utc.tm_mon, window_start_utc.tm_mday,
-        window_start_utc.tm_hour, window_start_utc.tm_min, window_start_utc.tm_sec,
-    )
-    logger.info("download_and_advance_loop: window=%s, to_download=%d", window_start_str, len(to_download))
+    window_start_str = _to_utc_stamp(task_started_at, offset_s=-60)
+    # Upper bound: a margin after the last submission, so all of this task's
+    # videos (created during submission) are included but later tasks' are not.
+    window_end_str = _to_utc_stamp(submit_end_at, offset_s=300) if submit_end_at else ""
+    logger.info("download_and_advance_loop: window=[%s..%s], to_download=%d",
+                window_start_str, window_end_str or "∞", len(to_download))
 
     elapsed = 0
     first_round = True
@@ -116,7 +133,7 @@ async def download_and_advance_loop(
             logger.warning("Navigate to history failed: %s", e)
         await asyncio.sleep(8)
 
-        cards = await _extract_all_cards(page, window_start_str)
+        cards = await _extract_all_cards(page, window_start_str, window_end_str)
         logger.info("History: %d cards found", len(cards))
 
         for card in cards:
@@ -130,7 +147,7 @@ async def download_and_advance_loop(
             if not await _click_card_open_popup(page, card):
                 continue
 
-            info = await _get_popup_status(page, window_start_str)
+            info = await _get_popup_status(page, window_start_str, window_end_str)
             cid = info.get("name", cid or f"card_{card['index']}")
 
             if cid in downloaded_ids or cid in permanently_failed_ids:
@@ -175,23 +192,18 @@ async def download_and_advance_loop(
     return results
 
 
-async def rescan_downloads(page: Page, task_started_at, existing_cids: set[str], on_progress=None) -> list[str]:
+async def rescan_downloads(page: Page, task_started_at, existing_cids: set[str], on_progress=None, submit_end_at=None) -> list[str]:
     """Single-pass probe of the history page for NEW downloadable videos.
 
     Used by the download center's 'rescan' feature: no conversation advancing,
     just open the history page once and download anything in the task's time
     window that isn't already in existing_cids. Returns the new file paths.
     """
-    from datetime import timedelta
-
     DOWNLOADS_DIR.mkdir(exist_ok=True)
     new_files: list[str] = []
 
-    window_start_utc = (task_started_at.astimezone() - timedelta(seconds=60)).utctimetuple()
-    window_start_str = "{:04d}{:02d}{:02d}{:02d}{:02d}{:02d}".format(
-        window_start_utc.tm_year, window_start_utc.tm_mon, window_start_utc.tm_mday,
-        window_start_utc.tm_hour, window_start_utc.tm_min, window_start_utc.tm_sec,
-    )
+    window_start_str = _to_utc_stamp(task_started_at, offset_s=-60)
+    window_end_str = _to_utc_stamp(submit_end_at, offset_s=300) if submit_end_at else ""
 
     try:
         await page.goto(HISTORY_URL, wait_until="domcontentloaded", timeout=30000)
@@ -199,7 +211,7 @@ async def rescan_downloads(page: Page, task_started_at, existing_cids: set[str],
         logger.warning("Rescan: navigate to history failed: %s", e)
     await asyncio.sleep(8)
 
-    cards = await _extract_all_cards(page, window_start_str)
+    cards = await _extract_all_cards(page, window_start_str, window_end_str)
     logger.info("Rescan: %d cards found", len(cards))
 
     for card in cards:
@@ -212,7 +224,7 @@ async def rescan_downloads(page: Page, task_started_at, existing_cids: set[str],
         if not await _click_card_open_popup(page, card):
             continue
 
-        info = await _get_popup_status(page, window_start_str)
+        info = await _get_popup_status(page, window_start_str, window_end_str)
         cid = info.get("name", cid or f"card_{card['index']}")
 
         if cid in existing_cids or not info.get("inWindow", True):
@@ -241,10 +253,14 @@ async def rescan_downloads(page: Page, task_started_at, existing_cids: set[str],
     return new_files
 
 
-async def _extract_all_cards(page: Page, window_start_str: str = "") -> list[dict]:
-    """Get all visible history cards by size, with name extracted from card text."""
+async def _extract_all_cards(page: Page, window_start_str: str = "", window_end_str: str = "") -> list[dict]:
+    """Get all visible history cards by size, with name extracted from card text.
+
+    A card is in-window when its cid timestamp is within [window_start, window_end].
+    window_end_str empty means no upper bound.
+    """
     for _ in range(15):
-        cards = await page.evaluate("""(windowStart) => {
+        cards = await page.evaluate("""([windowStart, windowEnd]) => {
             const seen = new Set();
             const results = [];
             for (const d of document.querySelectorAll('div')) {
@@ -258,11 +274,15 @@ async def _extract_all_cards(page: Page, window_start_str: str = "") -> list[dic
                 const m = txt.match(/Creative agent_(\\d{14})/);
                 const name = m ? 'Creative agent_' + m[1] : '';
                 const ts = m ? m[1] : '';
-                const inWindow = !windowStart || !ts || ts >= windowStart;
+                let inWindow = true;
+                if (ts) {
+                    if (windowStart && ts < windowStart) inWindow = false;
+                    if (windowEnd && ts > windowEnd) inWindow = false;
+                }
                 results.push({ index: results.length, name, ts, inWindow });
             }
             return results;
-        }""", window_start_str)
+        }""", [window_start_str, window_end_str])
         if len(cards) > 0:
             break
         await asyncio.sleep(2)
@@ -306,9 +326,9 @@ async def _click_card_open_popup(page: Page, card: dict) -> bool:
     return await page.locator('.byted-modal-body').count() > 0
 
 
-async def _get_popup_status(page: Page, window_start_str: str = "") -> dict:
+async def _get_popup_status(page: Page, window_start_str: str = "", window_end_str: str = "") -> dict:
     """Read status from the open byted-modal popup."""
-    return await page.evaluate("""(windowStart) => {
+    return await page.evaluate("""([windowStart, windowEnd]) => {
         const modal = document.querySelector('.byted-modal-body');
         if (!modal) return { status: 'unknown', name: '', inWindow: false };
 
@@ -351,12 +371,13 @@ async def _get_popup_status(page: Page, window_start_str: str = "") -> dict:
         }
 
         let inWindow = true;
-        if (windowStart && nameMatch) {
-            if (nameMatch[1] < windowStart) inWindow = false;
+        if (nameMatch) {
+            if (windowStart && nameMatch[1] < windowStart) inWindow = false;
+            if (windowEnd && nameMatch[1] > windowEnd) inWindow = false;
         }
 
         return { status, name, inWindow };
-    }""", window_start_str)
+    }""", [window_start_str, window_end_str])
 
 
 async def _download_from_popup(page: Page, save_path: str) -> bool:
