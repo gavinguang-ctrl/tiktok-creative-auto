@@ -175,6 +175,72 @@ async def download_and_advance_loop(
     return results
 
 
+async def rescan_downloads(page: Page, task_started_at, existing_cids: set[str], on_progress=None) -> list[str]:
+    """Single-pass probe of the history page for NEW downloadable videos.
+
+    Used by the download center's 'rescan' feature: no conversation advancing,
+    just open the history page once and download anything in the task's time
+    window that isn't already in existing_cids. Returns the new file paths.
+    """
+    from datetime import timedelta
+
+    DOWNLOADS_DIR.mkdir(exist_ok=True)
+    new_files: list[str] = []
+
+    window_start_utc = (task_started_at.astimezone() - timedelta(seconds=60)).utctimetuple()
+    window_start_str = "{:04d}{:02d}{:02d}{:02d}{:02d}{:02d}".format(
+        window_start_utc.tm_year, window_start_utc.tm_mon, window_start_utc.tm_mday,
+        window_start_utc.tm_hour, window_start_utc.tm_min, window_start_utc.tm_sec,
+    )
+
+    try:
+        await page.goto(HISTORY_URL, wait_until="domcontentloaded", timeout=30000)
+    except Exception as e:
+        logger.warning("Rescan: navigate to history failed: %s", e)
+    await asyncio.sleep(8)
+
+    cards = await _extract_all_cards(page, window_start_str)
+    logger.info("Rescan: %d cards found", len(cards))
+
+    for card in cards:
+        if not card.get("inWindow", True):
+            continue
+        cid = card.get("name", "")
+        if cid and cid in existing_cids:
+            continue
+
+        if not await _click_card_open_popup(page, card):
+            continue
+
+        info = await _get_popup_status(page, window_start_str)
+        cid = info.get("name", cid or f"card_{card['index']}")
+
+        if cid in existing_cids or not info.get("inWindow", True):
+            await _close_popup(page)
+            continue
+
+        if info["status"] == "downloadable":
+            save_path = str(DOWNLOADS_DIR / f"{cid}.mp4")
+            if os.path.exists(save_path):
+                if cid not in existing_cids:
+                    new_files.append(save_path)
+                    existing_cids.add(cid)
+                await _close_popup(page)
+                continue
+            ok = await _download_from_popup(page, save_path)
+            if ok:
+                new_files.append(save_path)
+                existing_cids.add(cid)
+                if on_progress:
+                    await on_progress(f"新增下载 {len(new_files)}")
+            await _close_popup(page)
+        else:
+            await _close_popup(page)
+
+    logger.info("Rescan done: %d new files", len(new_files))
+    return new_files
+
+
 async def _extract_all_cards(page: Page, window_start_str: str = "") -> list[dict]:
     """Get all visible history cards by size, with name extracted from card text."""
     for _ in range(15):

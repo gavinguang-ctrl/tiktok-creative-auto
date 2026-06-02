@@ -220,7 +220,7 @@ async def _handle_rejection_and_retry(page: Page, rejection_count: int = 0) -> b
         return True
 
 
-async def advance_single_conversation(page: Page, budget_s: float = 420) -> str:
+async def advance_single_conversation(page: Page, budget_s: float = 420, on_progress=None) -> str:
     """Push a single conversation toward '正在生成视频' / 'Generating video'.
 
     Returns:
@@ -266,6 +266,9 @@ async def advance_single_conversation(page: Page, budget_s: float = 420) -> str:
             if elapsed_now - last_log_t >= 30:
                 logger.info("advance_single_conversation: waiting, elapsed=%.0fs", elapsed_now)
                 last_log_t = elapsed_now
+                if on_progress:
+                    remaining = max(0, int(budget_s - elapsed_now))
+                    await on_progress(f"等待生成中... 已等 {int(elapsed_now)}s（最多再等 {remaining}s）")
 
             await asyncio.sleep(5)
 

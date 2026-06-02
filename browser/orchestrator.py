@@ -15,6 +15,7 @@ from browser.trends import (
 from browser.chat import click_new_chat, fill_prompt, click_send
 from models.schemas import InputData
 from services.template import render_prompt
+from config import TIKTOK_CREATIVE_URL
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,17 @@ async def run_scripted_steps(
     async def progress(msg: str):
         if on_progress:
             await on_progress(msg)
+
+    # Ensure we're on the chat page. After a previous task's download phase the
+    # page is left on the history URL (.../create/history), which has no chat
+    # input box — navigate back to chat so "开启新对话" and the editor exist.
+    if "/chat" not in page.url:
+        await progress("返回聊天页面...")
+        try:
+            await page.goto(TIKTOK_CREATIVE_URL, wait_until="domcontentloaded", timeout=30000)
+        except Exception as e:
+            logger.warning("Navigate to chat page failed: %s", e)
+        await asyncio.sleep(3)
 
     await progress("等待页面加载...")
     await page.wait_for_load_state("domcontentloaded")

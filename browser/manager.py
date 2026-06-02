@@ -34,17 +34,45 @@ class BrowserManager:
         logger.info("Chrome launched with CDP on port %d, profile=%s", CDP_PORT, user_data_dir)
 
     async def connect(self) -> BrowserContext:
-        if self._context:
-            return self._context
-        self._playwright = await async_playwright().start()
+        # Reuse the cached context only if the browser is still connected.
+        # Chrome may have been closed/restarted since we last connected, which
+        # leaves a stale context that raises TargetClosedError on use.
+        if self._context and self._browser and self._browser.is_connected():
+            try:
+                _ = self._context.pages  # touch to confirm it is still alive
+                return self._context
+            except Exception:
+                logger.info("Cached context is stale, reconnecting...")
+        await self._reset_connection()
+
+        if self._playwright is None:
+            self._playwright = await async_playwright().start()
         try:
             self._browser = await self._playwright.chromium.connect_over_cdp(CDP_URL)
         except Exception:
             logger.info("Chrome not running, launching...")
             await self.launch_chrome()
             self._browser = await self._playwright.chromium.connect_over_cdp(CDP_URL)
+
+        # A freshly launched Chrome may not have a context yet; wait for one.
+        for _ in range(10):
+            if self._browser.contexts:
+                break
+            await asyncio.sleep(0.5)
+        if not self._browser.contexts:
+            raise RuntimeError("Connected to Chrome but no browser context is available")
         self._context = self._browser.contexts[0]
         return self._context
+
+    async def _reset_connection(self):
+        """Drop stale browser/context references without killing Chrome."""
+        if self._browser is not None:
+            try:
+                await self._browser.close()
+            except Exception:
+                pass
+        self._browser = None
+        self._context = None
 
     async def new_page(self, url: str | None = None) -> Page:
         ctx = await self.connect()
