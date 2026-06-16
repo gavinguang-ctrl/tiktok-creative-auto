@@ -1,31 +1,166 @@
 let uploadedImagePaths = [];
 let uploadedVideoPaths = [];
 let currentTaskId = null;
-let subcategoryData = {};
 let queuePollTimer = null;
 
 document.addEventListener("DOMContentLoaded", () => {
-  loadSubcategories();
   loadHistory();
   startQueuePolling();
+  renderImageThumbs();
 
   document.getElementById("mainForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     await previewPrompt();
   });
 
-  document.getElementById("category").addEventListener("change", updateSubCategoryOptions);
+  // Trend source change controls country visibility
+  document.getElementById("trendSource").addEventListener("change", updateCountryVisibility);
+  updateCountryVisibility();
 
-  document.getElementById("subCategory").addEventListener("change", () => {
-    const sel = document.getElementById("subCategory");
-    const hint = document.getElementById("subCategoryEnHint");
-    const opt = sel.options[sel.selectedIndex];
-    hint.textContent = opt && opt.getAttribute("data-en") ? opt.getAttribute("data-en") : "";
-  });
-
-  document.getElementById("imageFiles").addEventListener("change", (e) => showFileList("imageList", e.target.files));
+  // Picking image files uploads + appends them immediately (thumbnails update).
+  document.getElementById("imageFiles").addEventListener("change", onImageFilesPicked);
   document.getElementById("videoFiles").addEventListener("change", (e) => showFileList("videoList", e.target.files));
 });
+
+function updateCountryVisibility() {
+  const source = document.getElementById("trendSource").value;
+  const countryGroup = document.getElementById("countryGroup");
+  countryGroup.style.display = source === "top_ads" ? "" : "none";
+}
+
+// ===== Autofill from product URL =====
+// Helper: basename of a path (handles both / and \ separators).
+function baseName(p) {
+  return (p || "").split(/[\\/]/).pop();
+}
+
+// Render the product-image thumbnails from uploadedImagePaths, plus an "add" tile.
+function renderImageThumbs() {
+  const grid = document.getElementById("imageThumbs");
+  if (!grid) return;
+  const tiles = uploadedImagePaths
+    .map((p, i) => {
+      const name = baseName(p);
+      const src = `/api/uploads/${encodeURIComponent(name)}`;
+      return `
+        <div class="thumb" title="${escapeHtml(name)}">
+          <img src="${src}" alt="${escapeHtml(name)}" loading="lazy"
+               onerror="this.classList.add('broken')">
+          <button type="button" class="thumb-del" title="删除"
+                  onclick="removeImage(${i})">×</button>
+        </div>`;
+    })
+    .join("");
+  const addTile = `
+    <button type="button" class="thumb-add" onclick="document.getElementById('imageFiles').click()" title="添加图片">
+      <span>+</span><small>添加</small>
+    </button>`;
+  grid.innerHTML = tiles + addTile;
+}
+
+// Upload picked files immediately and APPEND their paths (never overwrite).
+async function onImageFilesPicked(e) {
+  const input = e.target;
+  if (!input.files || !input.files.length) return;
+  const grid = document.getElementById("imageThumbs");
+  if (grid) grid.classList.add("uploading");
+  try {
+    const form = new FormData();
+    for (const f of input.files) form.append("files", f);
+    const resp = await fetch("/api/upload", { method: "POST", body: form });
+    const data = await resp.json();
+    const paths = data.paths || [];
+    // Append, de-duplicating by basename.
+    const seen = new Set(uploadedImagePaths.map(baseName));
+    for (const p of paths) {
+      if (!seen.has(baseName(p))) { uploadedImagePaths.push(p); seen.add(baseName(p)); }
+    }
+  } catch (err) {
+    alert("图片上传失败: " + err.message);
+  } finally {
+    input.value = "";  // allow re-picking the same file
+    if (grid) grid.classList.remove("uploading");
+    renderImageThumbs();
+  }
+}
+
+// Remove one image: just deselect it (drop from the upload list). The file stays
+// on disk — we only un-select it from this task.
+function removeImage(index) {
+  if (uploadedImagePaths[index] === undefined) return;
+  uploadedImagePaths.splice(index, 1);
+  renderImageThumbs();
+}
+
+function clearTaskForm() {
+  // Reset all task fields + uploaded media so a new task starts blank.
+  ["productName", "productPrice", "productDetails", "sellingPoints"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  });
+  uploadedImagePaths = [];
+  uploadedVideoPaths = [];
+  renderImageThumbs();
+  const vidList = document.getElementById("videoList");
+  if (vidList) vidList.textContent = "";
+  const imgInput = document.getElementById("imageFiles");
+  if (imgInput) imgInput.value = "";
+  const vidInput = document.getElementById("videoFiles");
+  if (vidInput) vidInput.value = "";
+  // Hide any stale prompt preview
+  const preview = document.getElementById("promptPreview");
+  if (preview) preview.classList.add("hidden");
+  const genPrompt = document.getElementById("generatedPrompt");
+  if (genPrompt) genPrompt.value = "";
+}
+
+async function autofillFromUrl() {
+  const url = document.getElementById("productLink").value.trim();
+  const status = document.getElementById("autofillStatus");
+  const btn = document.getElementById("autofillBtn");
+  if (!url) { alert("请先填写产品链接"); return; }
+
+  // New task: clear all old content (fields + images) before filling.
+  clearTaskForm();
+
+  btn.disabled = true;
+  status.classList.remove("hidden");
+  status.classList.remove("err");
+  status.textContent = "正在打开商品页并自动填充，请稍候（约1-2分钟）...";
+
+  try {
+    const form = new FormData();
+    form.append("product_url", url);
+    const resp = await fetch("/api/autofill", { method: "POST", body: form });
+    const data = await resp.json();
+    if (!resp.ok) {
+      status.classList.add("err");
+      status.textContent = "自动填充失败: " + (data.error || resp.statusText);
+      return;
+    }
+
+    if (data.product_details) document.getElementById("productDetails").value = data.product_details;
+    if (data.selling_points) document.getElementById("sellingPoints").value = data.selling_points;
+    if (data.product_name) document.getElementById("productName").value = data.product_name;
+
+    if (Array.isArray(data.image_paths) && data.image_paths.length) {
+      uploadedImagePaths = data.image_paths;
+      renderImageThumbs();
+    }
+
+    const mediaN = data.media_image_count || 0;
+    const reviewN = data.review_image_count || 0;
+    status.textContent =
+      `已填充：名称${data.product_name ? "✓" : "—"} 描述${data.product_details ? "✓" : "—"} ` +
+      `卖点${data.selling_points ? "✓" : "—"}，商品图 ${mediaN} 张 + 评论手持图 ${reviewN} 张` +
+      (data.removed_count ? `（剔除 ${data.removed_count} 张含人脸）` : "");
+  } catch (e) {
+    status.classList.add("err");
+    status.textContent = "自动填充失败: " + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
 
 // ===== Tab switching =====
 function switchTab(name) {
@@ -37,63 +172,6 @@ function switchTab(name) {
   if (name === "downloads") loadResults();
   if (name === "template") loadTemplate();
 }
-
-// ===== Subcategories =====
-async function loadSubcategories() {
-  try {
-    const resp = await fetch("/api/subcategories");
-    subcategoryData = await resp.json();
-    updateSubCategoryOptions();
-  } catch (e) {
-    subcategoryData = {};
-  }
-}
-
-function updateSubCategoryOptions() {
-  const category = document.getElementById("category").value;
-  const group = document.getElementById("subCategoryGroup");
-  const select = document.getElementById("subCategory");
-  const subs = subcategoryData[category] || subcategoryData[""] || [];
-  if (subs.length === 0) {
-    group.style.display = "none";
-    select.innerHTML = '<option value="">-- 所有趋势 --</option>';
-    return;
-  }
-  group.style.display = "";
-  select.innerHTML = '<option value="">-- 所有趋势 --</option>';
-  for (const sub of subs) {
-    const opt = document.createElement("option");
-    if (typeof sub === "object" && sub.en) {
-      opt.value = sub.en;
-      opt.textContent = sub.zh;
-      opt.setAttribute("data-en", sub.en);
-    } else {
-      opt.value = sub;
-      opt.textContent = sub;
-    }
-    select.appendChild(opt);
-  }
-}
-
-async function refreshSubcategories() {
-  const hint = document.getElementById("subCategoryHint");
-  hint.textContent = "正在抓取子分类...";
-  try {
-    const resp = await fetch("/api/scrape-subcategories", { method: "POST" });
-    if (!resp.ok) {
-      const err = await resp.json();
-      hint.textContent = "抓取失败: " + (err.error || resp.statusText);
-      return;
-    }
-    subcategoryData = await resp.json();
-    hint.textContent = "更新完成";
-    updateSubCategoryOptions();
-  } catch (e) {
-    hint.textContent = "抓取失败: " + e.message;
-  }
-}
-
-// PLACEHOLDER_REST
 
 // ===== History & Favorites (backend) =====
 let historyCache = [];
@@ -161,13 +239,13 @@ function loadFromHistory(id) {
   document.getElementById("language").value = t.language || "越南语";
   document.getElementById("subtitleEnabled").checked = t.subtitle_enabled !== false;
   document.getElementById("category").value = t.category || "";
-  updateSubCategoryOptions();
-  document.getElementById("subCategory").value = t.sub_category || "";
-  document.getElementById("videoCount").value = t.video_count || "1";
+  document.getElementById("trendSource").value = t.trend_source || "top_ads";
+  updateCountryVisibility();
+  document.getElementById("videoCount").value = t.video_count || "0";
   document.getElementById("startTrendIndex").value = t.start_trend_index || "0";
   uploadedImagePaths = t.image_paths || [];
   uploadedVideoPaths = t.video_paths || [];
-  document.getElementById("imageList").textContent = uploadedImagePaths.map((p) => p.split(/[\\\/]/).pop()).join(", ");
+  renderImageThumbs();
   document.getElementById("videoList").textContent = uploadedVideoPaths.map((p) => p.split(/[\\\/]/).pop()).join(", ");
 }
 
@@ -253,10 +331,10 @@ async function confirmAndRun() {
   progressFill.style.width = "0%";
   progressFill.style.background = "#0066cc";
 
-  const imageInput = document.getElementById("imageFiles");
+  // Images are uploaded immediately when picked (see onImageFilesPicked), so
+  // uploadedImagePaths is already the curated list — do NOT re-upload/overwrite.
   const videoInput = document.getElementById("videoFiles");
   try {
-    if (imageInput.files.length > 0) uploadedImagePaths = await uploadFiles("imageFiles");
     if (videoInput.files.length > 0) uploadedVideoPaths = await uploadFiles("videoFiles");
   } catch (e) {
     console.error("Upload failed:", e);
@@ -272,7 +350,7 @@ async function confirmAndRun() {
     language: document.getElementById("language").value,
     subtitle_enabled: document.getElementById("subtitleEnabled").checked,
     category: document.getElementById("category").value,
-    sub_category: document.getElementById("subCategory").value,
+    trend_source: document.getElementById("trendSource").value,
     video_count: document.getElementById("videoCount").value,
     start_trend_index: document.getElementById("startTrendIndex").value,
     image_paths: uploadedImagePaths.join(","),
@@ -530,11 +608,14 @@ async function zipSelected() {
 
 async function rescanSelected() {
   const ids = Array.from(document.querySelectorAll(".rsel:checked")).map((b) => b.value);
-  if (!ids.length) { alert("请先勾选任务名"); return; }
+  const isAll = !ids.length;
+  if (isAll && !confirm("未选择具体任务，将对所有任务重新探测下载，确认？")) return;
   const status = document.getElementById("rescanStatus");
-  status.textContent = "已加入队列，重新探测下载中...";
+  status.textContent = isAll
+    ? "已加入队列，正在对全部任务重新探测下载..."
+    : "已加入队列，重新探测下载中...";
   const form = new FormData();
-  form.append("task_ids", ids.join(","));
+  form.append("task_ids", ids.join(","));  // empty string = all
   const resp = await fetch("/api/results/rescan", { method: "POST", body: form });
   const data = await resp.json();
   if (!resp.ok) { status.textContent = "错误: " + (data.error || ""); return; }

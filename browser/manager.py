@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import logging
+from pathlib import Path
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page
 
 from config import CHROME_PATH, CDP_PORT, CDP_URL, TIKTOK_CREATIVE_URL, BASE_DIR, DOWNLOADS_DIR
@@ -19,6 +21,8 @@ class BrowserManager:
 
     async def launch_chrome(self):
         user_data_dir = BASE_DIR / "chrome_profile"
+        # Patch Chrome Preferences BEFORE launch so download dir is correct
+        self._patch_chrome_download_prefs(user_data_dir)
         self._chrome_process = subprocess.Popen(
             [
                 CHROME_PATH,
@@ -32,6 +36,29 @@ class BrowserManager:
         )
         await asyncio.sleep(3)
         logger.info("Chrome launched with CDP on port %d, profile=%s", CDP_PORT, user_data_dir)
+
+    @staticmethod
+    def _patch_chrome_download_prefs(user_data_dir: Path):
+        """Overwrite Chrome Preferences to force download directory BEFORE launch."""
+        prefs_file = user_data_dir / "Default" / "Preferences"
+        if not prefs_file.exists():
+            return
+        try:
+            data = json.loads(prefs_file.read_text(encoding="utf-8"))
+            dl_path = str(DOWNLOADS_DIR.resolve())
+            changed = False
+            if data.get("download", {}).get("default_directory") != dl_path:
+                data.setdefault("download", {})["default_directory"] = dl_path
+                data["download"]["prompt_for_download"] = False
+                changed = True
+            if data.get("savefile", {}).get("default_directory") != dl_path:
+                data.setdefault("savefile", {})["default_directory"] = dl_path
+                changed = True
+            if changed:
+                prefs_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                logger.info("Patched Chrome Preferences: download dir -> %s", dl_path)
+        except Exception as e:
+            logger.warning("Failed to patch Chrome Preferences: %s", e)
 
     async def connect(self) -> BrowserContext:
         # Reuse the cached context only if the browser is still connected.
@@ -95,15 +122,32 @@ class BrowserManager:
         return page
 
     async def _setup_download_behavior(self, page: Page):
-        """Configure Chrome to download files to our downloads directory via CDP."""
+        """Configure Chrome to download files to our downloads directory via CDP.
+
+        Uses both Browser-level and Page-level setDownloadBehavior for maximum
+        reliability with externally-launched Chrome instances.
+        """
         try:
             DOWNLOADS_DIR.mkdir(exist_ok=True)
+            dl_path = str(DOWNLOADS_DIR.resolve())
             cdp = await page.context.new_cdp_session(page)
+
+            # Browser-level: affects all pages, more reliable for attached browsers
+            try:
+                await cdp.send("Browser.setDownloadBehavior", {
+                    "behavior": "allow",
+                    "downloadPath": dl_path,
+                })
+                logger.info("CDP Browser.setDownloadBehavior set to %s", dl_path)
+            except Exception:
+                pass
+
+            # Page-level fallback
             await cdp.send("Page.setDownloadBehavior", {
                 "behavior": "allow",
-                "downloadPath": str(DOWNLOADS_DIR.resolve()),
+                "downloadPath": dl_path,
             })
-            logger.info("CDP download path set to %s", DOWNLOADS_DIR.resolve())
+            logger.info("CDP Page.setDownloadBehavior set to %s", dl_path)
         except Exception as e:
             logger.warning("Failed to set CDP download behavior: %s", e)
 
