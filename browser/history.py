@@ -7,6 +7,7 @@ import os
 import shutil
 import time
 from datetime import timedelta
+from pathlib import Path
 
 from playwright.async_api import Page
 
@@ -44,6 +45,7 @@ async def download_and_advance_loop(
     pending_advance_titles: list[str],
     on_progress=None,
     submit_end_at=None,
+    target_cids: set[str] | None = None,
 ):
     """Check half-done tasks in chat, then download completed videos from history.
 
@@ -66,23 +68,28 @@ async def download_and_advance_loop(
     if not to_download:
         return results
 
+    # When target_cids is provided, use its count as the download goal
+    # (it's already deduplicated and in the same format as downloaded_ids keys)
+    download_goal = len(target_cids) if target_cids else len(to_download)
+
     window_start_str = _to_utc_stamp(task_started_at, offset_s=-60)
     # Upper bound: a margin after the last submission, so all of this task's
     # videos (created during submission) are included but later tasks' are not.
     window_end_str = _to_utc_stamp(submit_end_at, offset_s=300) if submit_end_at else ""
-    logger.info("download_and_advance_loop: window=[%s..%s], to_download=%d",
-                window_start_str, window_end_str or "∞", len(to_download))
+    logger.info("download_and_advance_loop: window=[%s..%s], to_download=%d, target_cids=%d",
+                window_start_str, window_end_str or "∞", len(to_download),
+                len(target_cids) if target_cids else 0)
 
     elapsed = 0
     first_round = True
 
     while elapsed < HISTORY_MAX_WAIT_S:
         done_count = len(downloaded_ids) + len(permanently_failed_ids)
-        if done_count >= len(to_download):
+        if done_count >= download_goal:
             break
 
         if on_progress:
-            await on_progress(f"轮询: 已下载 {len(downloaded_ids)}/{len(to_download)}, 失败 {len(permanently_failed_ids)}")
+            await on_progress(f"轮询: 已下载 {len(downloaded_ids)}/{download_goal}, 失败 {len(permanently_failed_ids)}")
 
         # Step 1: Check half-done tasks in chat
         titles_to_check = [t for t in submitted_titles if t not in chat_checked and t not in permanently_failed_ids]
@@ -100,6 +107,11 @@ async def download_and_advance_loop(
                 if not ok:
                     chat_checked.add(title)
                     continue
+
+                # Auto-click reply button if present (advance the conversation)
+                from browser.chat import try_click_first_reply
+                if await try_click_first_reply(page):
+                    await asyncio.sleep(5)
 
                 fatal = await has_fatal_error(page)
                 if fatal:
@@ -133,58 +145,57 @@ async def download_and_advance_loop(
             logger.warning("Navigate to history failed: %s", e)
         await asyncio.sleep(8)
 
-        cards = await _extract_all_cards(page, window_start_str, window_end_str)
+        cards = await _extract_all_cards(page)
         logger.info("History: %d cards found", len(cards))
 
         for card in cards:
-            # Skip cards outside time window without opening
-            if not card.get("inWindow", True):
-                continue
-            cid = card.get("name", "")
-            if cid and (cid in downloaded_ids or cid in permanently_failed_ids):
-                continue
-
-            if not await _click_card_open_popup(page, card):
+            status = card.get("status", "unknown")
+            if status != "downloadable":
+                if status == "failed":
+                    cid = card.get("name", f"card_{card['index']}")
+                    permanently_failed_ids.add(cid)
                 continue
 
-            info = await _get_popup_status(page, window_start_str, window_end_str)
-            cid = info.get("name", cid or f"card_{card['index']}")
+            # Open popup to get real cid and download
+            if not await _click_card_open_popup(page, card["index"]):
+                continue
+
+            info = await _get_popup_info(page)
+            cid = info.get("name", "") or card.get("name", "") or f"card_{card['index']}"
 
             if cid in downloaded_ids or cid in permanently_failed_ids:
                 await _close_popup(page)
                 continue
-            if not info.get("inWindow", True):
+
+            # If target_cids provided, only claim videos belonging to this batch
+            if target_cids and cid not in target_cids:
                 await _close_popup(page)
                 continue
 
-            status = info["status"]
-
-            if status == "downloadable":
-                save_path = str(DOWNLOADS_DIR / f"{cid}.mp4")
-                if os.path.exists(save_path):
-                    downloaded_ids[cid] = save_path
-                    await _close_popup(page)
-                    continue
-                ok = await _download_from_popup(page, save_path)
-                if ok:
-                    results.append(save_path)
-                    downloaded_ids[cid] = save_path
-                    if on_progress:
-                        await on_progress(f"已下载 {len(downloaded_ids)}/{len(to_download)}")
-                await _close_popup(page)
-
-            elif status == "failed":
+            if info.get("status") == "failed":
                 permanently_failed_ids.add(cid)
                 await _close_popup(page)
+                continue
 
-            else:
+            save_path = str(DOWNLOADS_DIR / f"{cid}.mp4")
+            if os.path.exists(save_path):
+                downloaded_ids[cid] = save_path
                 await _close_popup(page)
+                continue
 
-        if len(downloaded_ids) + len(permanently_failed_ids) >= len(to_download):
+            ok = await _download_from_popup(page, save_path)
+            if ok:
+                results.append(save_path)
+                downloaded_ids[cid] = save_path
+                if on_progress:
+                    await on_progress(f"已下载 {len(downloaded_ids)}/{download_goal}")
+            await _close_popup(page)
+
+        if len(downloaded_ids) + len(permanently_failed_ids) >= download_goal:
             break
 
         if on_progress:
-            await on_progress(f"已下载 {len(downloaded_ids)}/{len(to_download)}，{HISTORY_POLL_INTERVAL_S}s后再检查...")
+            await on_progress(f"已下载 {len(downloaded_ids)}/{download_goal}，{HISTORY_POLL_INTERVAL_S}s后再检查...")
         await asyncio.sleep(HISTORY_POLL_INTERVAL_S)
         elapsed += HISTORY_POLL_INTERVAL_S
 
@@ -196,93 +207,122 @@ async def rescan_downloads(page: Page, task_started_at, existing_cids: set[str],
     """Single-pass probe of the history page for NEW downloadable videos.
 
     Used by the download center's 'rescan' feature: no conversation advancing,
-    just open the history page once and download anything in the task's time
-    window that isn't already in existing_cids. Returns the new file paths.
+    just open the history page once and download anything that isn't already in
+    existing_cids. Returns the new file paths.
+
+    existing_cids is mutated in-place (shared across tasks in a batch rescan),
+    so that a video claimed by one task won't be re-claimed by the next.
+
+    Navigation is skipped if the page is already on the history URL (avoids
+    redundant page reloads when called in a loop for multiple tasks).
     """
     DOWNLOADS_DIR.mkdir(exist_ok=True)
     new_files: list[str] = []
 
-    window_start_str = _to_utc_stamp(task_started_at, offset_s=-60)
-    window_end_str = _to_utc_stamp(submit_end_at, offset_s=300) if submit_end_at else ""
+    # Only navigate if not already on the history page
+    current_url = page.url or ""
+    if HISTORY_URL not in current_url:
+        try:
+            await page.goto(HISTORY_URL, wait_until="domcontentloaded", timeout=30000)
+        except Exception as e:
+            logger.warning("Rescan: navigate to history failed: %s", e)
+        await asyncio.sleep(8)
 
-    try:
-        await page.goto(HISTORY_URL, wait_until="domcontentloaded", timeout=30000)
-    except Exception as e:
-        logger.warning("Rescan: navigate to history failed: %s", e)
-    await asyncio.sleep(8)
-
-    cards = await _extract_all_cards(page, window_start_str, window_end_str)
+    cards = await _extract_all_cards(page)
     logger.info("Rescan: %d cards found", len(cards))
 
     for card in cards:
-        if not card.get("inWindow", True):
-            continue
-        cid = card.get("name", "")
-        if cid and cid in existing_cids:
+        if card.get("status") != "downloadable":
             continue
 
-        if not await _click_card_open_popup(page, card):
+        # Open popup to get real cid
+        if not await _click_card_open_popup(page, card["index"]):
             continue
 
-        info = await _get_popup_status(page, window_start_str, window_end_str)
-        cid = info.get("name", cid or f"card_{card['index']}")
+        info = await _get_popup_info(page)
+        cid = info.get("name", "") or card.get("name", "") or f"card_{card['index']}"
 
-        if cid in existing_cids or not info.get("inWindow", True):
+        if cid in existing_cids:
             await _close_popup(page)
             continue
 
-        if info["status"] == "downloadable":
-            save_path = str(DOWNLOADS_DIR / f"{cid}.mp4")
-            if os.path.exists(save_path):
-                if cid not in existing_cids:
-                    new_files.append(save_path)
-                    existing_cids.add(cid)
-                await _close_popup(page)
-                continue
-            ok = await _download_from_popup(page, save_path)
-            if ok:
+        save_path = str(DOWNLOADS_DIR / f"{cid}.mp4")
+        if os.path.exists(save_path):
+            if cid not in existing_cids:
                 new_files.append(save_path)
                 existing_cids.add(cid)
-                if on_progress:
-                    await on_progress(f"新增下载 {len(new_files)}")
             await _close_popup(page)
-        else:
-            await _close_popup(page)
+            continue
+
+        ok = await _download_from_popup(page, save_path)
+        if ok:
+            new_files.append(save_path)
+            existing_cids.add(cid)
+            if on_progress:
+                await on_progress(f"新增下载 {len(new_files)}")
+        await _close_popup(page)
 
     logger.info("Rescan done: %d new files", len(new_files))
     return new_files
 
 
 async def _extract_all_cards(page: Page, window_start_str: str = "", window_end_str: str = "") -> list[dict]:
-    """Get all visible history cards by size, with name extracted from card text.
+    """Get all visible history cards from the grid container.
 
-    A card is in-window when its cid timestamp is within [window_start, window_end].
-    window_end_str empty means no upper bound.
+    New TikTok layout uses a CSS grid; each child is a card.
+    Cards with a <video> element are downloadable; others are generating/failed.
+    Since card text no longer shows 'Creative agent_TIMESTAMP', we derive a cid
+    from the video src URL hash or use positional index as fallback.
     """
+    cards = []
     for _ in range(15):
-        cards = await page.evaluate("""([windowStart, windowEnd]) => {
-            const seen = new Set();
+        cards = await page.evaluate("""() => {
+            const grid = document.querySelector('[class*="grid-cols"]');
+            if (!grid) return [];
+            const children = [...grid.children];
             const results = [];
-            for (const d of document.querySelectorAll('div')) {
-                const r = d.getBoundingClientRect();
-                if (r.width < 180 || r.width > 280 || r.height < 350 || r.height > 450) continue;
-                if (r.x < 0) continue;
-                const k = Math.round(r.x) + ',' + Math.round(r.y + window.scrollY);
-                if (seen.has(k)) continue;
-                seen.add(k);
-                const txt = (d.innerText || '');
-                const m = txt.match(/Creative agent_(\\d{14})/);
-                const name = m ? 'Creative agent_' + m[1] : '';
-                const ts = m ? m[1] : '';
-                let inWindow = true;
-                if (ts) {
-                    if (windowStart && ts < windowStart) inWindow = false;
-                    if (windowEnd && ts > windowEnd) inWindow = false;
+            for (let i = 0; i < children.length; i++) {
+                const child = children[i];
+                const r = child.getBoundingClientRect();
+                if (r.width < 50 || r.height < 50 || r.x < 0) continue;
+
+                const txt = (child.innerText || '').trim();
+                const video = child.querySelector('video');
+                const videoSrc = video ? (video.src || video.getAttribute('src') || '') : '';
+
+                // Derive a cid from video URL (use vid= param or URL hash)
+                let cid = '';
+                if (videoSrc) {
+                    const vidMatch = videoSrc.match(/vid=([^&]+)/);
+                    if (vidMatch) {
+                        cid = vidMatch[1];
+                    } else {
+                        // Use hash portion of the path as unique id
+                        const pathParts = new URL(videoSrc).pathname.split('/');
+                        const hashPart = pathParts.find(p => /^[a-f0-9]{20,}$/.test(p));
+                        if (hashPart) cid = hashPart;
+                    }
                 }
-                results.push({ index: results.length, name, ts, inWindow });
+
+                let status = 'unknown';
+                if (video && videoSrc) {
+                    status = 'downloadable';
+                } else if (txt.includes('正在生成') || txt.includes('Generating')) {
+                    status = 'generating';
+                } else if (txt.includes('失败') || txt.includes('Failed') || txt.includes('fail')) {
+                    status = 'failed';
+                }
+
+                results.push({
+                    index: i,
+                    name: cid,
+                    status: status,
+                    videoSrc: videoSrc,
+                    inWindow: true
+                });
             }
             return results;
-        }""", [window_start_str, window_end_str])
+        }""")
         if len(cards) > 0:
             break
         await asyncio.sleep(2)
@@ -290,47 +330,42 @@ async def _extract_all_cards(page: Page, window_start_str: str = "", window_end_
     return cards
 
 
-async def _click_card_open_popup(page: Page, card: dict) -> bool:
-    """Click the nth card to open its modal popup using CDP mouse events."""
-    idx = card["index"]
 
-    if await page.locator('.byted-modal-body').count() > 0:
+async def _click_card_open_popup(page: Page, card_index: int) -> bool:
+    """Click the nth card in the grid to open its detail popup."""
+    # Close any existing popup
+    modal = page.locator('.byted-content-container.byted-modal-content-container')
+    if await modal.count() > 0 and await modal.first.is_visible():
         await page.keyboard.press("Escape")
         await asyncio.sleep(2)
 
     box = await page.evaluate("""(idx) => {
-        const seen = new Set();
-        let n = 0;
-        for (const d of document.querySelectorAll('div')) {
-            const rect = d.getBoundingClientRect();
-            if (rect.width < 180 || rect.width > 280 || rect.height < 350 || rect.height > 450) continue;
-            if (rect.x < 0) continue;
-            const key = Math.round(rect.x) + ',' + Math.round(rect.y + window.scrollY);
-            if (seen.has(key)) continue;
-            seen.add(key);
-            if (n === idx) {
-                d.scrollIntoView({block: 'center'});
-                const newRect = d.getBoundingClientRect();
-                return {x: newRect.x + newRect.width/2, y: newRect.y + newRect.height/2};
-            }
-            n++;
-        }
-        return null;
-    }""", idx)
+        const grid = document.querySelector('[class*="grid-cols"]');
+        if (!grid) return null;
+        const children = [...grid.children];
+        if (idx >= children.length) return null;
+        const child = children[idx];
+        child.scrollIntoView({block: 'center'});
+        const rect = child.getBoundingClientRect();
+        return {x: rect.x + rect.width/2, y: rect.y + rect.height/4};
+    }""", card_index)
 
     if not box:
         return False
 
     await cdp_click(page, box["x"], box["y"])
     await asyncio.sleep(4)
-    return await page.locator('.byted-modal-body').count() > 0
+
+    # Check if popup appeared (new selector)
+    modal = page.locator('.byted-content-container.byted-modal-content-container')
+    return await modal.count() > 0 and await modal.first.is_visible()
 
 
-async def _get_popup_status(page: Page, window_start_str: str = "", window_end_str: str = "") -> dict:
-    """Read status from the open byted-modal popup."""
-    return await page.evaluate("""([windowStart, windowEnd]) => {
-        const modal = document.querySelector('.byted-modal-body');
-        if (!modal) return { status: 'unknown', name: '', inWindow: false };
+async def _get_popup_info(page: Page) -> dict:
+    """Read cid and status from the open popup."""
+    return await page.evaluate("""() => {
+        const modal = document.querySelector('.byted-content-container.byted-modal-content-container');
+        if (!modal) return { status: 'unknown', name: '' };
 
         const txt = (modal.innerText || '');
         let name = '';
@@ -338,107 +373,97 @@ async def _get_popup_status(page: Page, window_start_str: str = "", window_end_s
         if (nameMatch) name = 'Creative agent_' + nameMatch[1];
 
         let status = 'unknown';
-        let dlEnabled = false;
-        const allEls = modal.querySelectorAll('*');
-        for (const el of allEls) {
-            const t = (el.innerText || '').trim();
-            if (t === '下载' && (el.tagName.startsWith('KS-BUTTON') || el.tagName === 'BUTTON')) {
-                const style = getComputedStyle(el);
-                const disabled = el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true'
-                    || style.opacity < 0.5 || style.pointerEvents === 'none'
-                    || el.classList.contains('disabled');
-                if (!disabled) { dlEnabled = true; break; }
-            }
-        }
-
-        let statusText = '';
-        const statusLabels = ['已完成', '已导出', '正在生成', '失败'];
-        for (const el of allEls) {
-            if (el.children.length > 0) continue;
-            const t = (el.innerText || '').trim();
-            for (const label of statusLabels) {
-                if (t === label) { statusText = t; break; }
-            }
-            if (statusText) break;
-        }
-
-        if (txt.includes('失败')) {
+        if (txt.includes('失败') || txt.includes('Failed')) {
             status = 'failed';
-        } else if (statusText === '正在生成') {
+        } else if (txt.includes('正在生成') || txt.includes('Generating')) {
             status = 'generating';
-        } else if (dlEnabled || statusText === '已完成' || statusText === '已导出') {
+        } else if (txt.includes('已完成') || txt.includes('已导出') || txt.includes('Completed')) {
             status = 'downloadable';
         }
 
-        let inWindow = true;
-        if (nameMatch) {
-            if (windowStart && nameMatch[1] < windowStart) inWindow = false;
-            if (windowEnd && nameMatch[1] > windowEnd) inWindow = false;
+        // Also check if download button exists and is enabled
+        const btns = modal.querySelectorAll('ks-button-1-1-11');
+        for (const btn of btns) {
+            if ((btn.innerText || '').trim() === '下载' || (btn.innerText || '').trim() === 'Download') {
+                status = 'downloadable';
+                break;
+            }
         }
 
-        return { status, name, inWindow };
-    }""", [window_start_str, window_end_str])
+        return { status, name };
+    }""")
 
 
 async def _download_from_popup(page: Page, save_path: str) -> bool:
-    """Click the download button via CDP and wait for file to appear."""
-    box = await page.evaluate("""() => {
-        const modal = document.querySelector('.byted-modal-body');
-        if (!modal) return null;
-        const els = modal.querySelectorAll('ks-button-1-1-11');
-        for (const el of els) {
-            if ((el.innerText||'').trim() === '下载') {
-                el.scrollIntoView({block: 'center'});
-                return null;  // scroll first, re-read after
+    """Click the download button in popup via JS click and wait for file."""
+    # Set CDP download behavior (may not stick on externally-launched Chrome)
+    try:
+        cdp_session = await page.context.new_cdp_session(page)
+        await cdp_session.send("Page.setDownloadBehavior", {
+            "behavior": "allow",
+            "downloadPath": str(DOWNLOADS_DIR.resolve()),
+        })
+    except Exception as e:
+        logger.warning("CDP setDownloadBehavior failed: %s", e)
+
+    # Also try Browser.setDownloadBehavior (more reliable for attached browsers)
+    try:
+        await cdp_session.send("Browser.setDownloadBehavior", {
+            "behavior": "allow",
+            "downloadPath": str(DOWNLOADS_DIR.resolve()),
+        })
+    except Exception:
+        pass
+
+    # JS click the download button (more reliable than CDP mouse events)
+    clicked = await page.evaluate("""() => {
+        const modal = document.querySelector('.byted-content-container.byted-modal-content-container');
+        if (!modal) return false;
+        const btns = modal.querySelectorAll('ks-button-1-1-11');
+        for (const btn of btns) {
+            const t = (btn.innerText || '').trim();
+            if (t === '下载' || t === 'Download') {
+                btn.click();
+                return true;
             }
         }
-        return null;
-    }""")
-    await asyncio.sleep(1)
-
-    box = await page.evaluate("""() => {
-        const modal = document.querySelector('.byted-modal-body');
-        if (!modal) return null;
-        const els = modal.querySelectorAll('ks-button-1-1-11');
-        for (const el of els) {
-            if ((el.innerText||'').trim() === '下载') {
-                const rect = el.getBoundingClientRect();
-                return {x: rect.x + rect.width/2, y: rect.y + rect.height/2};
-            }
-        }
-        return null;
+        return false;
     }""")
 
-    if not box:
-        logger.warning("Download button not found in modal")
+    if not clicked:
+        logger.warning("Download button not found in popup")
         return False
 
+    logger.info("JS-clicked download button, waiting for file...")
     now = time.time()
 
-    cdp_session = await page.context.new_cdp_session(page)
-    await cdp_session.send("Page.setDownloadBehavior", {
-        "behavior": "allow",
-        "downloadPath": str(DOWNLOADS_DIR.resolve()),
-    })
-    x, y = box['x'], box['y']
-    await cdp_session.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1})
-    await cdp_session.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1})
-    logger.info("CDP click download at (%.0f, %.0f)", x, y)
+    # Monitor both project downloads dir AND Chrome's default downloads dir
+    chrome_downloads = Path(os.path.expanduser("~/Downloads"))
+    search_dirs = [DOWNLOADS_DIR, chrome_downloads]
 
     for _ in range(60):
         await asyncio.sleep(2)
-        new_files = [f for f in glob.glob(str(DOWNLOADS_DIR / "*.mp4")) if os.path.getmtime(f) >= now - 2]
+        new_files = []
+        for d in search_dirs:
+            new_files.extend(
+                f for f in glob.glob(str(d / "*.mp4"))
+                if os.path.getmtime(f) >= now - 2
+            )
         if new_files:
             src = max(new_files, key=os.path.getmtime)
             await asyncio.sleep(3)
+            # Check file is not still being written (.crdownload gone, size stable)
+            if not os.path.exists(src):
+                continue
             final_size = os.path.getsize(src)
             await asyncio.sleep(1)
             if os.path.getsize(src) == final_size and final_size > 1000:
-                if src != save_path and os.path.basename(src) != os.path.basename(save_path):
+                # Move to target save_path regardless of where it landed
+                if os.path.abspath(src) != os.path.abspath(save_path):
                     shutil.move(src, save_path)
-                logger.info("Downloaded %s (%d bytes)", save_path, final_size)
+                logger.info("Downloaded %s (%d bytes, from %s)", save_path, final_size, Path(src).parent.name)
                 return True
-    logger.warning("Download timed out")
+    logger.warning("Download timed out for %s", save_path)
     return False
 
 

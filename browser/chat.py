@@ -55,7 +55,18 @@ async def click_send(page: Page):
 
 
 async def try_click_first_reply(page: Page) -> bool:
-    """Try to click the first reply button. Returns True if clicked."""
+    """Try to click the first reply/suggestion button. Returns True if clicked.
+
+    Scrolls chat to bottom first to ensure buttons are in view.
+    """
+    # Scroll chat area to bottom to reveal reply buttons
+    await page.evaluate("""() => {
+        const main = document.querySelector('main, [role=main]');
+        if (main) main.scrollTop = main.scrollHeight;
+        window.scrollTo(0, document.body.scrollHeight);
+    }""")
+    await asyncio.sleep(0.5)
+
     reply_btn = page.locator('button.tiktok-bodySm.rounded-full.border')
     try:
         if await reply_btn.count() > 0 and await reply_btn.first.is_visible(timeout=2000):
@@ -64,6 +75,17 @@ async def try_click_first_reply(page: Page) -> bool:
             return True
     except Exception:
         pass
+
+    # Broader fallback: ks-button with common reply-like text
+    fallback = page.locator('ks-button-1-1-11:has-text("Generate"), ks-button-1-1-11:has-text("生成")')
+    try:
+        if await fallback.count() > 0 and await fallback.first.is_visible(timeout=1000):
+            await fallback.first.click(force=True)
+            logger.info("Clicked reply button (fallback ks-button)")
+            return True
+    except Exception:
+        pass
+
     return False
 
 
@@ -109,26 +131,99 @@ async def has_fatal_error(page: Page) -> str | None:
 
 
 async def count_generating_status(page: Page, debug: bool = False) -> int:
-    """Count occurrences of the 'generating video' status pill (CN or EN)."""
-    result = await page.evaluate("""() => {
+    """Detect if the current conversation has reached the FINAL 'Generate Video' phase.
+
+    Returns > 0 only when the FINAL video render is active or finished — NOT during
+    the earlier product-brief / storyboard steps.
+
+    The earlier steps each show a generic "此过程可能需要 1min" time hint and a
+    "停止当前生成" button, so those are NOT reliable. The final video stage is uniquely
+    marked by the assistant's approval message ("...我正在为您生成视频" / "正在生成视频")
+    or by completion ("您的视频已完成" / a playable <video>).
+    """
+    result = await page.evaluate(r"""() => {
         const matches = [];
-        const els = document.querySelectorAll('*');
-        for (const el of els) {
+        const allEls = document.querySelectorAll('*');
+
+        // The final-video stage shows a header "正在生成视频..." where the trailing
+        // dots are a child <span>, so the text-carrying element is NOT a leaf
+        // (children.length === 1). We therefore allow up to a few children but
+        // bound the text length so we never match a big container div.
+        for (const el of allEls) {
+            if (el.children.length > 3) continue;
+            const t = (el.innerText || '').trim();
+            if (t.length === 0 || t.length > 40) continue;
+            // FINAL video render — in progress (header text)
+            if (
+                t.includes('正在生成视频') ||
+                t.includes('正在为您生成视频') ||
+                t.includes('正在为你生成视频') ||
+                /Generating\s+(the\s+)?(final\s+)?video/i.test(t)
+            ) {
+                if (!el.closest('button.tiktok-bodySm.rounded-full.border')) {
+                    matches.push({ text: t.slice(0, 40), tag: el.tagName });
+                }
+            }
+        }
+        if (matches.length > 0) return matches;
+
+        // FINAL video render — completed (assistant message, can be longer / nested)
+        for (const el of allEls) {
             if (el.children.length > 0) continue;
             const t = (el.innerText || '').trim();
-            if (t.length === 0 || t.length > 50) continue;
-            const isGenerating =
-                /^正在生成/.test(t) ||
-                /^Generating video/i.test(t);
-            if (!isGenerating) continue;
-            if (el.closest('button.tiktok-bodySm.rounded-full.border')) continue;
-            matches.push({ text: t, tag: el.tagName });
+            if (t.length === 0 || t.length > 120) continue;
+            if (
+                t.includes('您的视频已完成') ||
+                t.includes('你的视频已完成') ||
+                t.includes('视频已完成') ||
+                /your video is (ready|complete|done)/i.test(t)
+            ) {
+                matches.push({ text: t.slice(0, 50), tag: el.tagName });
+            }
         }
+        if (matches.length > 0) return matches;
+
+        // Completed: a playable video element is present.
+        const videos = document.querySelectorAll('video');
+        for (const v of videos) {
+            if (v.offsetParent && v.src) {
+                matches.push({ text: 'video_element', tag: 'VIDEO' });
+            }
+        }
+
         return matches;
     }""")
     if debug or len(result) > 0:
         logger.info("count_generating_status: %d matches: %s", len(result), result[:3])
     return len(result)
+
+
+async def _detect_step_progress(page: Page) -> str:
+    """Check if the conversation is actively generating (any step).
+
+    Returns the detected status text (e.g. '正在生成产品简介', '正在生成分镜',
+    'loading'), or '' if nothing found.
+    """
+    return await page.evaluate(r"""() => {
+        const allEls = document.querySelectorAll('*');
+        for (const el of allEls) {
+            if (el.children.length > 0) continue;
+            const t = (el.innerText || '').trim();
+            if (t.length === 0 || t.length > 80) continue;
+            // Any "正在生成..." text = AI is working on a step
+            if (/^正在生成/.test(t) || /^Generating/i.test(t)) {
+                if (!el.closest('button.tiktok-bodySm.rounded-full.border')) {
+                    return t.slice(0, 40);
+                }
+            }
+        }
+        // Check for loading spinner
+        const spinners = document.querySelectorAll('[class*="loadingIndicator"]');
+        for (const s of spinners) {
+            if (s.offsetParent) return 'loading';
+        }
+        return '';
+    }""")
 
 
 class StuckDetector:
@@ -221,7 +316,11 @@ async def _handle_rejection_and_retry(page: Page, rejection_count: int = 0) -> b
 
 
 async def advance_single_conversation(page: Page, budget_s: float = 420, on_progress=None) -> str:
-    """Push a single conversation toward '正在生成视频' / 'Generating video'.
+    """Push a single conversation toward video generation.
+
+    Waits until '正在生成视频' / 'Generating video' is detected before returning.
+    Clicks reply buttons to advance through intermediate steps.
+    Extends the effective wait when intermediate progress is observed.
 
     Returns:
         'generating' — success, video generation started
@@ -229,25 +328,45 @@ async def advance_single_conversation(page: Page, budget_s: float = 420, on_prog
         'needs_more_time' — budget expired but page still alive
     """
     await asyncio.sleep(2)
-    baseline_count = await count_generating_status(page, debug=True)
-    logger.info("advance_single_conversation: baseline=%d, budget=%ds", baseline_count, budget_s)
+
+    # Scroll to bottom and try clicking reply button immediately
+    await try_click_first_reply(page)
+    await asyncio.sleep(2)
+
+    # Immediately check if generation is already in progress
+    initial_count = await count_generating_status(page, debug=True)
+    if initial_count > 0:
+        logger.info("advance_single_conversation: generation already active (count=%d)", initial_count)
+        return "generating"
+
+    logger.info("advance_single_conversation: no generation yet, waiting (budget=%ds)", budget_s)
 
     detector = StuckDetector(page)
     last_log_t = 0
+    last_step = ""
+    # Extended budget: when we see intermediate progress, allow up to 900s total
+    max_budget = max(budget_s, 900)
 
-    while not detector.budget_expired(budget_s):
+    while not detector.budget_expired(max_budget):
         try:
             fatal = await has_fatal_error(page)
             if fatal:
                 logger.warning("advance_single_conversation: fatal error: %s", fatal)
                 return "dead"
 
+            # Check for 3/3 (final goal)
             cur_count = await count_generating_status(page)
-            if cur_count > baseline_count:
-                logger.info("Video generation started (pill %d -> %d)", baseline_count, cur_count)
+            if cur_count > 0:
+                logger.info("Video generation started (count=%d)", cur_count)
                 return "generating"
-            if cur_count < baseline_count:
-                baseline_count = cur_count
+
+            # Check intermediate step progress (1/3, 2/3, loading)
+            step = await _detect_step_progress(page)
+            if step and step != last_step:
+                logger.info("advance_single_conversation: step progress detected: %s", step)
+                last_step = step
+                # Reset the stuck detector — we ARE making progress
+                detector.last_progress_at = asyncio.get_event_loop().time()
 
             if await _handle_rejection_and_retry(page, detector.rejection_count):
                 detector.rejection_count += 1
@@ -259,16 +378,27 @@ async def advance_single_conversation(page: Page, budget_s: float = 420, on_prog
                 continue
 
             if await detector.is_dead():
-                logger.warning("advance_single_conversation: page is dead")
-                return "dead"
+                # Only truly dead if we haven't seen any step progress
+                if not last_step:
+                    logger.warning("advance_single_conversation: page is dead (no step progress ever)")
+                    return "dead"
+                else:
+                    logger.info("advance_single_conversation: DOM idle but step %s was seen, continuing", last_step)
+                    detector.last_progress_at = asyncio.get_event_loop().time()
 
             elapsed_now = asyncio.get_event_loop().time() - detector.started_at
             if elapsed_now - last_log_t >= 30:
-                logger.info("advance_single_conversation: waiting, elapsed=%.0fs", elapsed_now)
+                logger.info("advance_single_conversation: waiting, elapsed=%.0fs, last_step=%s", elapsed_now, last_step or "none")
                 last_log_t = elapsed_now
                 if on_progress:
-                    remaining = max(0, int(budget_s - elapsed_now))
-                    await on_progress(f"等待生成中... 已等 {int(elapsed_now)}s（最多再等 {remaining}s）")
+                    remaining = max(0, int(max_budget - elapsed_now))
+                    step_info = f" (步骤 {last_step})" if last_step else ""
+                    await on_progress(f"等待生成视频中{step_info}... 已等 {int(elapsed_now)}s（最多再等 {remaining}s）")
+
+            # If past the original budget but no step progress was ever seen, give up
+            if elapsed_now >= budget_s and not last_step:
+                logger.info("advance_single_conversation: original budget expired, no step progress seen")
+                return "needs_more_time"
 
             await asyncio.sleep(5)
 
@@ -278,5 +408,5 @@ async def advance_single_conversation(page: Page, budget_s: float = 420, on_prog
                 return "needs_more_time"
             raise
 
-    logger.info("advance_single_conversation: budget expired")
+    logger.info("advance_single_conversation: max budget (%ds) expired, last_step=%s", int(max_budget), last_step)
     return "needs_more_time"

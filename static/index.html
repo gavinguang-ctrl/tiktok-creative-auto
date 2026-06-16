@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>TikTok Creative Studio 自动化</title>
-    <link rel="stylesheet" href="/static/style.css?v=3">
+    <link rel="stylesheet" href="/static/style.css?v=4">
 </head>
 <body>
     <div class="container">
@@ -31,7 +31,8 @@
                 <div id="guideContent" class="guide-content hidden">
                     <h4>操作流程</h4>
                     <ol>
-                        <li>填写产品信息、上传图片</li>
+                        <li>优先填写产品URL，点「自动填充」自动抓取描述、卖点和图片（含人脸的图片会自动剔除）</li>
+                        <li>检查并补充产品信息</li>
                         <li>选择类目和生成数量</li>
                         <li>点击「预览提示词」确认内容</li>
                         <li>点击「确认并执行」加入任务队列</li>
@@ -48,11 +49,31 @@
 
             <!-- PLACEHOLDER_FORM -->
 
+            <div class="form-group full-width autofill-box">
+                <label>产品链接（优先填写）</label>
+                <div class="autofill-row">
+                    <input type="url" id="productLink" placeholder="https://... (Amazon / TikTok Shop / Shopify)">
+                    <button type="button" class="btn-primary" id="autofillBtn" onclick="autofillFromUrl()">自动填充</button>
+                </div>
+                <span class="hint">填入URL后点「自动填充」：自动抓取商品描述、卖点，下载媒体图片并剔除含人脸的图片</span>
+                <p id="autofillStatus" class="autofill-status hidden"></p>
+            </div>
+
             <form id="mainForm" class="form-grid">
                 <div class="form-group">
-                    <label>爆款趋势类目</label>
+                    <label>趋势来源</label>
+                    <select id="trendSource">
+                        <option value="top_ads">Top ads（爆款广告）</option>
+                        <option value="templates">Templates（模板）</option>
+                        <option value="tiktok_trends">TikTok trends（流行趋势）</option>
+                    </select>
+                    <span class="hint">选择从哪个 tab 开始，遍历完后自动切换下一个</span>
+                </div>
+
+                <div class="form-group">
+                    <label>行业</label>
                     <select id="category">
-                        <option value="">-- 不选择，使用默认趋势 --</option>
+                        <option value="">-- 不选择，使用默认 --</option>
                         <option value="家居用品">家居用品</option>
                         <option value="美妆个护">美妆个护</option>
                         <option value="服装及配饰">服装及配饰</option>
@@ -60,24 +81,14 @@
                         <option value="家电">家电</option>
                         <option value="运动与户外活动">运动与户外活动</option>
                         <option value="应用">应用</option>
+                        <option value="美食">美食</option>
                     </select>
-                    <button type="button" class="btn-small" onclick="refreshSubcategories()" style="margin-top:4px">🔄 更新子分类数据</button>
-                    <span class="hint" id="subCategoryHint"></span>
-                </div>
-
-                <div class="form-group" id="subCategoryGroup" style="display:none">
-                    <label>趋势子分类</label>
-                    <select id="subCategory">
-                        <option value="">-- 所有趋势 --</option>
-                    </select>
-                    <span class="hint" id="subCategoryEnHint"></span>
-                    <span class="hint">遇类似的子分类，优先选靠前的</span>
                 </div>
 
                 <div class="form-group">
                     <label>生成视频数量</label>
-                    <input type="number" id="videoCount" min="1" max="20" value="1">
-                    <span class="hint">依次选择类目下 N 个爆款趋势</span>
+                    <input type="number" id="videoCount" min="0" max="99" value="0">
+                    <span class="hint">不填或0 = 循环所有tab直到完成，最大99</span>
                 </div>
 
                 <div class="form-group">
@@ -107,13 +118,8 @@
                     <textarea id="sellingPoints" rows="2" placeholder="用分号分隔多个卖点"></textarea>
                 </div>
 
-                <div class="form-group full-width">
-                    <label>产品链接</label>
-                    <input type="url" id="productLink" placeholder="https://...">
-                </div>
-
-                <div class="form-group">
-                    <label>售卖国家</label>
+                <div class="form-group" id="countryGroup">
+                    <label>售卖国家（地区）</label>
                     <select id="country">
                         <option value="越南">越南</option>
                         <option value="泰国">泰国</option>
@@ -123,6 +129,7 @@
                         <option value="美国">美国</option>
                         <option value="英国">英国</option>
                     </select>
+                    <span class="hint">仅 Top ads 时用于筛选地区</span>
                 </div>
 
                 <div class="form-group">
@@ -143,9 +150,9 @@
 
                 <div class="form-group full-width">
                     <label>产品图片</label>
-                    <input type="file" id="imageFiles" multiple accept="image/*">
-                    <div id="imageList" class="file-list"></div>
-                    <p class="hint-warn">❌ 不要上传带脸部的图片，截取脸部后再上传<br>✅ 要上传有手持的图片，帮助AI理解产品大小</p>
+                    <input type="file" id="imageFiles" multiple accept="image/*" class="hidden">
+                    <div id="imageThumbs" class="thumb-grid"></div>
+                    <p class="hint-warn">❌ 手动上传时不要传带脸部的图片<br>✅ 自动填充已加入商品图（剔除人脸）+ 评论区手持商品图（无人脸）。可在下方缩略图中删除不需要的，或点「+」添加</p>
                 </div>
 
                 <div class="form-group full-width">
@@ -244,6 +251,6 @@
         arrow.textContent = content.classList.contains('hidden') ? '▼' : '▲';
     }
     </script>
-    <script src="/static/app.js?v=22"></script>
+    <script src="/static/app.js?v=35"></script>
 </body>
 </html>

@@ -108,8 +108,12 @@ def load_results() -> dict:
     return _read_json(RESULTS_FILE, {})
 
 
-def save_result(task_id: str, name: str, time: str, files: list[dict], submit_end: str = ""):
-    """Record/merge a task's downloaded files. files: [{cid, filename, path}]."""
+def save_result(task_id: str, name: str, time: str, files: list[dict], submit_end: str = "", mark_new: bool = False):
+    """Record/merge a task's downloaded files. files: [{cid, filename, path}].
+
+    If mark_new=True, newly appended files get is_new=True (used by rescan to
+    highlight new discoveries). Existing files' is_new flags are cleared.
+    """
     with _lock:
         results = _read_json(RESULTS_FILE, {})
         entry = results.get(task_id, {"name": name, "time": time, "files": []})
@@ -117,9 +121,15 @@ def save_result(task_id: str, name: str, time: str, files: list[dict], submit_en
         entry["time"] = time or entry.get("time", "")
         if submit_end:
             entry["submit_end"] = submit_end
+        # Clear old is_new flags when adding new batch
+        if mark_new:
+            for f in entry["files"]:
+                f.pop("is_new", None)
         existing_cids = {f.get("cid") for f in entry["files"]}
         for f in files:
             if f.get("cid") not in existing_cids:
+                if mark_new:
+                    f["is_new"] = True
                 entry["files"].append(f)
                 existing_cids.add(f.get("cid"))
         results[task_id] = entry

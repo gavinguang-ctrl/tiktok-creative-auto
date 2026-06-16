@@ -13,8 +13,8 @@ class InputData(BaseModel):
     language: str = ""
     subtitle_enabled: bool = True
     category: str = ""
-    sub_category: str = ""
-    video_count: int = 1
+    trend_source: str = "top_ads"  # top_ads | templates | tiktok_trends
+    video_count: int = 0  # 0 = loop all tabs until exhausted
     start_trend_index: int = 0
     image_paths: list[str] = []
     video_paths: list[str] = []
@@ -36,8 +36,8 @@ class HistoryItem(BaseModel):
     language: str = ""
     subtitle_enabled: bool = True
     category: str = ""
-    sub_category: str = ""
-    video_count: int = 1
+    trend_source: str = "top_ads"
+    video_count: int = 0
     start_trend_index: int = 0
     image_paths: list[str] = []
     video_paths: list[str] = []

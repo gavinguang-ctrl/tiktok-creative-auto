@@ -151,6 +151,72 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
 .file-list { font-size: 12px; color: var(--text-dim); margin-top: 6px; word-break: break-all; }
 
 /* ============================================================
+   Image thumbnail grid (product images: add / delete before submit)
+   ============================================================ */
+.thumb-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+    gap: 10px;
+    margin-top: 8px;
+}
+.thumb-grid.uploading { opacity: 0.6; pointer-events: none; }
+.thumb {
+    position: relative;
+    aspect-ratio: 1 / 1;
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+    border: 1px solid var(--border-2);
+    background: var(--input-bg);
+}
+.thumb img {
+    width: 100%; height: 100%;
+    object-fit: cover;
+    display: block;
+}
+.thumb img.broken {
+    /* show a placeholder tint if the image fails to load */
+    object-fit: contain;
+    background: var(--surface-3);
+}
+.thumb-del {
+    position: absolute; top: 4px; right: 4px;
+    width: 22px; height: 22px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(10,12,17,0.75);
+    color: #fff;
+    font-size: 15px; line-height: 1;
+    cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    transition: background 0.16s, transform 0.12s;
+    backdrop-filter: blur(2px);
+}
+.thumb-del:hover { background: var(--danger); transform: scale(1.1); }
+.thumb-add {
+    aspect-ratio: 1 / 1;
+    border: 1.5px dashed var(--border-2);
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-mute);
+    cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 2px;
+    transition: all 0.16s;
+}
+.thumb-add span { font-size: 26px; font-weight: 300; line-height: 1; }
+.thumb-add small { font-size: 11px; }
+.thumb-add:hover { border-color: var(--accent); color: var(--accent); background: rgba(0,224,176,0.05); }
+
+/* Autofill from product URL */
+.autofill-box { background: rgba(0,224,176,0.05); border: 1px solid var(--border-2);
+    border-radius: var(--radius-sm); padding: 14px 16px; margin-bottom: 18px; }
+.autofill-row { display: flex; gap: 10px; align-items: stretch; }
+.autofill-row input { flex: 1; }
+.autofill-row .btn-primary { white-space: nowrap; padding: 10px 20px; }
+.autofill-status { font-size: 13px; color: var(--accent); margin-top: 10px; line-height: 1.5; }
+.autofill-status.err { color: #ff8a95; }
+
+/* ============================================================
    Buttons
    ============================================================ */
 .btn-primary {
